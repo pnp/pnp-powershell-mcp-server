@@ -25,6 +25,7 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 ### Changed
 
 - Changed the MCP SDK from 2.2.0 to 2.3.0 (`ModelContextProtocol`, `ModelContextProtocol.Extensions.Tasks`) and `Microsoft.Extensions.Hosting` from 10.0.11 to 10.0.13. [#34](https://github.com/pnp/pnp-powershell-mcp-server/pull/34)
+- Change the MCP SDK from 2.3.0 to 2.4.1. [#38](https://github.com/pnp/pnp-powershell-mcp-server/pull/38)
 - Changed `pnp_run_command` tasks to expire one hour after the longest a command can run, instead of being kept until the server exits. Each task now states its lifetime in `ttlMs`. [#34](https://github.com/pnp/pnp-powershell-mcp-server/pull/34)
 - Changed `tools/list` to a fixed order that follows the usual workflow: connecting, running a command, finding commands and samples, guidance, then session housekeeping. [#34](https://github.com/pnp/pnp-powershell-mcp-server/pull/34)
 - Changed the MCP SDK from 2.3.0 to 2.4.0 (`ModelContextProtocol`, `ModelContextProtocol.Extensions.Tasks`) and `Microsoft.Extensions.Hosting` from 10.0.13 to 10.0.15. [#36](https://github.com/pnp/pnp-powershell-mcp-server/pull/36)
