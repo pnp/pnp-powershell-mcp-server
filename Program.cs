@@ -1,7 +1,9 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using ModelContextProtocol.Extensions.Skills;
 using ModelContextProtocol.Extensions.Tasks;
+using ModelContextProtocol.Server;
 using PnPPowerShell.MCPServer.Models;
 using PnPPowerShell.MCPServer.Services;
 using PnPPowerShell.MCPServer.Tools;
@@ -24,6 +26,8 @@ const string ServerInstructions =
 
 var builder = Host.CreateApplicationBuilder(args);
 
+AuditLog.WarnIfIgnored();
+
 // Configure all logs to go to stderr (stdout is used for the MCP protocol messages).
 builder.Logging.AddConsole(o => o.LogToStandardErrorThreshold = LogLevel.Trace);
 
@@ -32,26 +36,35 @@ builder.Logging.AddConsole(o => o.LogToStandardErrorThreshold = LogLevel.Trace);
 builder.Services.AddSingleton<PowerShellSessionManager>();
 
 // Add the MCP services: the transport to use (stdio) and the tools to register.
+#pragma warning disable MCPEXP005 // Skills extension is experimental in SDK 2.4.0.
 builder.Services
-    .AddMcpServer(options => options.ServerInstructions = ServerInstructions)
+    .AddMcpServer(options =>
+    {
+        options.ServerInstructions = ServerInstructions;
+        options.ServerInfo = ServerIdentity.Create();
+    })
     .WithStdioServerTransport()
     .WithTasks(
-        new InMemoryMcpTaskStore(),
-        options =>
-        {
-            // Long-running tenant operations are the reason Tasks is here: a client that supports the
-            // extension can start the call and poll, instead of holding a request open. Metadata
-            // lookups are quick and stay synchronous so short calls do not pay for a task round-trip.
-            options.ExecutionModeSelector = request => request.Params?.Name switch
-            {
-                "pnp_run_command" => McpTaskExecutionMode.Optional,
-                _ => McpTaskExecutionMode.Synchronous,
-            };
-        })
+        new InMemoryMcpTaskStore { DefaultTimeToLive = TaskExecution.TimeToLive },
+        options => options.ExecutionModeSelector = TaskExecution.SelectMode)
     // Registered with a source-generated resolver: tools returning typed structured content cannot be
     // serialized by reflection under native AOT.
     .WithTools<PnPPowerShellTools>(ToolJson.Options)
     .WithTools<ScriptSampleTools>(ToolJson.Options)
-    .WithResources<PnPResources>();
+    .WithResources<PnPResources>()
+    .WithPrompts<PnPPrompts>(ToolJson.Options)
+    .WithSkillPackages(PnPSkills.All)
+    .WithCompleteHandler(CmdletCompletion.HandleAsync)
+    .WithRequestFilters(filters => filters.AddCallToolFilter(ToolFailure.Filter));
+#pragma warning restore MCPEXP005
+
+// After the SDK fills the collection, which otherwise follows declaration order.
+builder.Services.PostConfigure<McpServerOptions>(options =>
+{
+    if (options.ToolCollection is { } tools)
+    {
+        ToolOrder.Apply(tools);
+    }
+});
 
 await builder.Build().RunAsync();

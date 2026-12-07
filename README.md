@@ -103,6 +103,10 @@ claude mcp add pnp-powershell --scope user -- pnp-powershell-mcp-server
 
 ### Add to Claude Desktop
 
+**One click:** releases after 0.1.7-beta include a `pnp-powershell-<version>.mcpb` bundle on the [releases page](https://github.com/pnp/pnp-powershell-mcp-server/releases). Download it and open it; Claude Desktop installs it and asks whether to turn on read-only mode. The bundle carries the server itself for Windows and macOS, so it needs neither the .NET SDK nor `dotnet tool install` — only PowerShell 7.4+ and the `PnP.PowerShell` module.
+
+**By hand**, using the installed .NET tool:
+
 1. In Claude Desktop, open Settings by clicking on the hamburger icon in the top left corner.
 2. Select File > Settings (or press `Ctrl + ,`).
 3. In the Developer tab, click Edit Config.
@@ -141,6 +145,35 @@ claude mcp add pnp-powershell --scope user -- pnp-powershell-mcp-server
    ```
 
 4. Save and enable the `PnP PowerShell MCP Server` in the `Tools & MCP` tab and wait for the tools to load.
+
+### Add to OpenAI Codex
+
+Add the server to `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.pnp-powershell]
+command = "pnp-powershell-mcp-server"
+# Codex gives up on a tool call after 300 seconds by default; a command may run for 600.
+tool_timeout_sec = 660
+# Codex starts the server with only core system variables, so pass through the ones your sign-in uses.
+env_vars = ["ENTRAID_APP_ID", "ENTRAID_APP_CERTIFICATE_PATH"]
+```
+
+Set this server's own options, such as `PNP_MCP_READONLY`, with `env = { PNP_MCP_READONLY = "true" }` in the same table. If you raise `PNP_MCP_COMMAND_TIMEOUT_SECONDS`, raise `tool_timeout_sec` with it.
+
+### How each client behaves
+
+Every client connects, but they differ in how long they wait and how they ask you to confirm a destructive command. A confirmation that is declined, skipped or never shown means the command does not run.
+
+| Client | Long commands | Confirming a destructive command | Worth knowing |
+| --- | --- | --- | --- |
+| VS Code (GitHub Copilot Chat) | No time limit. Progress appears in the chat. | Asked inline in the chat as True / False. Autopilot and auto-approve never answer it; sending a new message skips it. | Tools are listed alphabetically. |
+| GitHub Copilot CLI | Set `timeout` on the server, in milliseconds, longer than `PNP_MCP_COMMAND_TIMEOUT_SECONDS`. | Asked in an interactive session. `copilot -p` and autopilot decline it. | Leave `--experimental` off: in that mode Copilot accepts a task reply only from tools that declare one, which `pnp_run_command` cannot, so its calls fail. |
+| Claude Code (terminal) | From 2.1.304, `pnp_run_command` runs as a background task with no time limit. Otherwise progress keeps the call alive. | Asked in a dialog, hidden while `/tasks` is open. A non-interactive run cancels the command instead. | |
+| Claude Code (VS Code extension) | Runs in the conversation; progress keeps the call alive. | Asked in a dialog. | MCP tasks are not available in the extension. |
+| OpenAI Codex | Raise `tool_timeout_sec` (see above); progress does not extend it. | Asked in the terminal UI, after Codex's own approval prompt. `codex exec` and the bypass mode decline it. | Pass sign-in variables with `env_vars`. |
+
+Tools that return structured content also repeat their text in a `text` field, because VS Code and Codex show the model only the structured part of a result.
 
 ## 📷 Use Cases
 
@@ -229,6 +262,27 @@ supports them can browse and cache the content instead of spending a tool call o
 | `pnp://best-practices` | The whole guidance document. |
 | `pnp://best-practices/{section}` | One section: `workflow`, `docs`, `sessions`, `config`, `readonly`, `output`, `destructive`, `auth`, `execution`, `patterns`. |
 | `pnp://cmdlet/{name}` | Help text for one cmdlet, preceded by its published documentation URL — e.g. `pnp://cmdlet/Get-PnPWeb`. |
+
+A client that supports completion is offered cmdlet names for `{name}` and section names for `{section}` as you type.
+
+### 💬 Prompts
+
+Two playbooks are published as MCP **prompts**, which clients list as slash commands (in Claude Code, `/mcp__pnp-powershell__connect`).
+
+| Prompt | Argument | What it does |
+| --- | --- | --- |
+| `connect` | `siteUrl` | Signs the conversation in to a site: checks the current connection, diagnoses what this machine can authenticate with, runs the connect command if it needs no person, and otherwise hands it to you and then connects the server once you have signed in. The URL must be a site URL; anything else is refused. |
+| `diagnose` | `siteUrl` (optional) | Reports whether `pwsh` and the module are ready and how you would sign in, without installing or changing anything. |
+
+### 🧩 Skills
+
+The server also serves one [skill over MCP](https://modelcontextprotocol.io/extensions/skills/overview), for clients that support the Skills extension. Only its name and description are sent up front; the client loads the body when a task calls for it.
+
+| Skill | What it carries |
+| --- | --- |
+| `pnp-connect` | The steps for getting connected, followed by the Prerequisites and Authentication sections of the guidance, unchanged. |
+
+In Claude Code (2.1.331 or later) it is listed by `/skills` and runs as `/<server name>:pnp-connect`. The skill is built from the same embedded guidance as `pnp_get_best_practices`, so there is no second copy. The Skills extension is experimental in the MCP C# SDK, and a client without it is unaffected.
 
 ### Sessions and `sessionId`
 
@@ -358,10 +412,13 @@ people who run its scripts.
 | Environment variable | Default | Description |
 | --- | --- | --- |
 | `PNP_MCP_COMMAND_TIMEOUT_SECONDS` | `600` | Wall-clock limit for a single `pnp_run_command` call. On timeout the session is terminated and the connection is lost. |
+| `PNP_MCP_PROGRESS_INTERVAL_SECONDS` | `30` | How often a running `pnp_run_command` reports progress to a client that asked for it, so the client's idle timeout does not cut off a long command. |
 | `PNP_MCP_CONFIRM_DESTRUCTIVE` | `true` | Set to `false` to run destructive commands (`Remove-*`, `Clear-*`, ...) without asking for confirmation. This is the only way to bypass the gate: there is no tool parameter that lets the model approve its own destructive command, so on a client that cannot show a confirmation prompt, destructive commands are simply blocked. |
 | `PNP_MCP_READONLY` | `false` | Set to `true` to refuse any command that would change Microsoft 365. Allowed verbs: `Get-`, `Export-`, `Test-`, `Convert-`/`ConvertTo-`/`ConvertFrom-`, `Read-`, `Measure-`, `Connect-`/`Disconnect-`, `Find-`, `Format-`, `Resolve-`, `Write-`, `Search-`, `Show-`, `Compare-`, plus pipeline shaping (`Select-`, `Where-`, `Sort-`, `Group-`, `ForEach-`, `Out-`, `Join-`, `Split-`). Refused: `Set-`, `Remove-`, `Add-`, `New-`, `Clear-`, `Invoke-`, `Update-`, `Move-`, `Enable-`/`Disable-`, `Grant-`/`Revoke-`, `Copy-`, `Import-`, `Restore-`, `Reset-`, `Rename-`, `Start-`/`Stop-`, `Register-`/`Unregister-`, and every other change verb — along with indirectly invoked commands, native executables, and state-changing method calls such as `ExecuteQuery`. See [Best Practices](./best-practices.md#read-only-mode) for the full table. Local file output (`Out-File`, `Export-*`) is still permitted. |
 | `PNP_MCP_ALLOW_SETUP` | `false` | Set to `true` to let `pnp_setup_environment` install the `PnP.PowerShell` module for the current user. Left unset, that tool changes nothing and returns the `Install-Module` command for you to run by hand. It never installs anything else, signs in, or touches the tenant. |
 | `PNP_MCP_MAX_OUTPUT_CHARS` | `50000` | Largest tool response returned, in characters. A JSON result set over the cap is summarised — true row count, field names, and as many whole rows as fit, plus a cursor for `pnp_get_result_page` — so the response stays complete and parseable. Anything else is truncated to its first whole lines with a note saying how much was dropped. Values below 2000 are ignored, since the note itself would leave no room for output. |
+| `PNP_MCP_TOOLS` | `all` | Which tools the server publishes. `core` publishes the nine needed to connect, run commands and look up cmdlets, and leaves out the four script-sample tools, `pnp_ping` and `pnp_list_sessions`, so fewer tool descriptions are sent with every request. To add some of those back, name them, separated by commas (`pnp_ping,pnp_list_sessions`). The nine core tools are always published: the server's instructions, its prompts and its diagnosis send the model to them. A tool that is left out cannot be called. An entry that is not a tool name is ignored with a line on stderr, and a value naming no valid tool publishes them all. |
+| `PNP_MCP_AUDIT_LOG` | _(unset)_ | Full path of a file to append one JSON line to for every `pnp_run_command` call: time, session, the command with secrets redacted (the values of secret parameters such as `-ClientSecret` and `-Password`, abbreviated or not, and whatever `ConvertTo-SecureString` is given; these are located by PowerShell's own parser, so quoting, grouping and line continuations make no difference. A secret first assigned to a variable or held in a hashtable is not recognised, so treat the file as sensitive), outcome (`ok`, `error`, `blocked`, `cancelled`, `timeout`, `confirmation_requested`), duration, what the confirmation gate flagged and whether it was confirmed. Command output is never written. At 10 MB the file is renamed to `<name>.1`, replacing the previous one. Several server processes can share one file: they take turns through a `<name>.lock` file beside it. On Linux and macOS both files are readable by their owner only. A relative path is ignored. |
 | `PNP_MCP_REPLAY_DIR` | _(unset)_ | **Testing only.** Answers every command from recorded fixtures in this directory instead of running it, so the server never reaches Microsoft 365. It announces itself on stderr when set. See [Recorded-playback tests](#recorded-playback-tests). |
 | `PNP_MCP_RECORD_DIR` | _(unset)_ | **Testing only.** Writes a scrubbed fixture for every command the server runs, into this directory. |
 | `PNP_SCRIPT_SAMPLES_PATH` | _(unset)_ | Your own script samples, searched alongside the community index and ranked ahead of a community sample that matches about as well. A `;`-separated list of full folder paths of `.ps1` files, [pnp/script-samples](https://github.com/pnp/script-samples) clones, and `https://` or `ssh://` Git URLs. `pnp_save_script_sample` writes to the first plain folder listed. See [Your own script samples](#your-own-script-samples). |
@@ -485,7 +542,8 @@ booleans are matched exactly — `PNP_MCP_READONLY` enables only on the literal 
 `yes` included, leaves the default in place.
 
 Clients that support the MCP **Tasks** extension can run `pnp_run_command` as a task and poll for the
-result, rather than holding the request open for the duration of a long tenant operation.
+result, rather than holding the request open for the duration of a long tenant operation. A destructive
+command run as a task still asks for confirmation: the task waits for the answer, then runs or cancels.
 
 ## 🏗️ How to build and run it locally
 

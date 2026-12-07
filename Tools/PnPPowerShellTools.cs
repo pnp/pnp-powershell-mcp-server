@@ -1,3 +1,4 @@
+using ModelContextProtocol;
 using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
 using PnPPowerShell.MCPServer.Models;
@@ -25,7 +26,7 @@ internal partial class PnPPowerShellTools
     private static partial Regex DestructiveCommandRegex();
 
     /// <summary>Per-command wall-clock limit; generous because long tenant-wide operations are normal here.</summary>
-    private static TimeSpan CommandTimeout =>
+    internal static TimeSpan CommandTimeout =>
         int.TryParse(Environment.GetEnvironmentVariable("PNP_MCP_COMMAND_TIMEOUT_SECONDS"), out var seconds) && seconds > 0
             ? TimeSpan.FromSeconds(seconds)
             : TimeSpan.FromMinutes(10);
@@ -100,7 +101,7 @@ internal partial class PnPPowerShellTools
     }
 
     [McpServerTool(
-        Name = "pnp_search_commands",
+        Name = "pnp_search_commands", Title = "Find a cmdlet",
         ReadOnly = true,
         Idempotent = true,
         OpenWorld = false,
@@ -253,7 +254,7 @@ internal partial class PnPPowerShellTools
     }
 
 
-    [McpServerTool(Name = "pnp_get_command_docs", ReadOnly = true, Idempotent = true, OpenWorld = false)]
+    [McpServerTool(Name = "pnp_get_command_docs", Title = "Cmdlet documentation", ReadOnly = true, Idempotent = true, OpenWorld = false)]
     [Description("Gets the reference documentation for one named cmdlet: its syntax, every parameter and what it means, the parameter sets, and examples. Use it once you know the cmdlet name and need to know how to call it.")]
     public static async Task<string> GetPnpCommandDocs(
         PowerShellSessionManager sessions,
@@ -320,15 +321,58 @@ internal partial class PnPPowerShellTools
         return OutputLimit.Apply(links + help, "Read the documentation pages linked above for the full reference.", PnPErrorHints.HintFor(help));
     }
 
-    [McpServerTool(Name = "pnp_run_command", ReadOnly = false, Destructive = true, Idempotent = false, OpenWorld = true)]
+    [McpServerTool(Name = "pnp_run_command", Title = "Run PnP PowerShell", ReadOnly = false, Destructive = true, Idempotent = false, OpenWorld = true)]
     [Description("Runs PnP PowerShell against the connected tenant and returns what it produced. This is the tool that does the actual work: use it to create, read, update, set, change, add, remove, delete, list, upload, download, copy, move, restore or report on sites, lists, libraries, files, folders, list items, users, groups, permissions, Teams, Entra ID objects, and tenant or site settings. Chain steps with semicolons or newlines. The Connect-PnPOnline connection persists across calls sharing a sessionId, so connect once and keep going.")]
     public static async Task<string> RunPnpCommand(
         PowerShellSessionManager sessions,
         McpServer server,
         RequestContext<CallToolRequestParams> context,
+        IProgress<ProgressNotificationValue> progress,
         [Description("PnP PowerShell command(s) to execute (e.g., \"Get-PnPSite\", \"Get-PnPList | Select-Object Title, ItemCount\")")] string command,
         [Description("Session to run in. Sessions keep their own PnP connection, so use a second name only when working against two tenants at once (default: \"default\")")] string? sessionId = null,
         CancellationToken cancellationToken = default)
+    {
+        if (!AuditLog.Enabled)
+        {
+            return await RunCoreAsync(sessions, server, context, progress, command, sessionId, null, cancellationToken);
+        }
+
+        var audit = new AuditLog.Entry { Command = command ?? string.Empty, Session = string.IsNullOrWhiteSpace(sessionId) ? PowerShellSessionManager.DefaultSessionId : sessionId.Trim() };
+        var started = System.Diagnostics.Stopwatch.StartNew();
+        var outcome = "error";
+
+        try
+        {
+            var result = await RunCoreAsync(sessions, server, context, progress, command!, sessionId, audit, cancellationToken);
+            outcome = AuditLog.Classify(result);
+
+            return result;
+        }
+        catch (InputRequiredException)
+        {
+            outcome = "confirmation_requested";
+            throw;
+        }
+        catch (OperationCanceledException)
+        {
+            outcome = "cancelled";
+            throw;
+        }
+        finally
+        {
+            AuditLog.Record(audit, outcome, started.Elapsed);
+        }
+    }
+
+    private static async Task<string> RunCoreAsync(
+        PowerShellSessionManager sessions,
+        McpServer server,
+        RequestContext<CallToolRequestParams> context,
+        IProgress<ProgressNotificationValue> progress,
+        string command,
+        string? sessionId,
+        AuditLog.Entry? audit,
+        CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(command))
         {
@@ -351,6 +395,12 @@ internal partial class PnPPowerShellTools
 
         var session = sessions.Get(sessionId);
 
+        if (audit is not null)
+        {
+            audit.Session = session.Id;
+            audit.Task = TaskExecution.RunsAsTask(context);
+        }
+
         // Analysis and execution share one budget, so queuing behind a long command still waits out
         // CommandTimeout rather than failing early, and a call cannot exceed the configured limit.
         var signIn = IsSignIn(command);
@@ -358,8 +408,11 @@ internal partial class PnPPowerShellTools
         var (analysisBudget, executionFloor) = SplitBudget(budget);
         var elapsed = System.Diagnostics.Stopwatch.StartNew();
 
+        await using var heartbeat = ProgressHeartbeat.StartFor(context, progress, budget);
+
         // Parsed rather than pattern-matched, so aliases and indirect invocation are seen for what they are.
         var (analysis, sessionError) = await ScriptAnalyzer.AnalyzeAsync(session, command, analysisBudget, cancellationToken);
+        audit?.Secrets = analysis?.Secrets;
 
         if (sessionError is not null)
         {
@@ -383,11 +436,17 @@ internal partial class PnPPowerShellTools
         }
 
         var flagged = DetermineConfirmationTarget(analysis, command);
+        audit?.Flagged = flagged;
         long? approvedGeneration = null;
         if (flagged is not null && !ConfirmationDisabled)
         {
             approvedGeneration = session.Generation;
-            var refusal = await ConfirmDestructiveAsync(server, context, $"{session.Id}\n{approvedGeneration}", command, flagged);
+
+            // Inside a task the prompt is awaited here; time spent waiting for a person is not the command's.
+            elapsed.Stop();
+            var refusal = await ConfirmDestructiveAsync(server, context, $"{session.Id}\n{approvedGeneration}", command, flagged, audit, cancellationToken);
+            elapsed.Start();
+
             if (refusal is not null)
             {
                 return refusal;
@@ -442,7 +501,7 @@ internal partial class PnPPowerShellTools
     }
 
     [McpServerTool(
-        Name = "pnp_get_result_page",
+        Name = "pnp_get_result_page", Title = "Next page of a large result",
         ReadOnly = true,
         Idempotent = true,
         OpenWorld = false,
@@ -534,7 +593,9 @@ internal partial class PnPPowerShellTools
         RequestContext<CallToolRequestParams> context,
         string session,
         string command,
-        string matchedCmdlet)
+        string matchedCmdlet,
+        AuditLog.Entry? audit,
+        CancellationToken cancellationToken)
     {
         // Bound to the session as it is now, so a reset, reconnect or other command in it voids the approval.
         var bound = $"{session}\n{command}";
@@ -549,39 +610,31 @@ internal partial class PnPPowerShellTools
                     "Re-run 'pnp_run_command' and confirm the command you are shown.";
             }
 
-            return EvaluateApproval(issuedFor, bound, response.Deserialize(InputResponse.ElicitResultJsonTypeInfo), matchedCmdlet);
+            var verdict = EvaluateApproval(issuedFor, bound, response.Deserialize(InputResponse.ElicitResultJsonTypeInfo), matchedCmdlet);
+            audit?.Confirmed = verdict is null;
+
+            return verdict;
         }
 
-        // IsMrtrSupported only says the round-trip can be represented; on the legacy bridge the client
-        // must additionally be able to elicit, or the SDK fails the call with an opaque error instead
-        // of letting us fall back.
-        if (server.IsMrtrSupported && server.ClientCapabilities?.Elicitation is not null)
+        // The prompt is a form; a client declaring only URL elicitation cannot show it.
+        if (server.ClientCapabilities?.Elicitation?.Form is not null)
         {
-            var state = IssueApproval(bound);
+            // A task is never retried, and the SDK fails one that throws InputRequiredException.
+            if (TaskExecution.RunsAsTask(context))
+            {
+                return await ConfirmInTaskAsync(server, command, matchedCmdlet, audit, cancellationToken);
+            }
 
-            throw new InputRequiredException(
-                inputRequests: new Dictionary<string, InputRequest>
-                {
-                    ["confirmDestructive"] = InputRequest.ForElicitation(new ElicitRequestParams
+            // IsMrtrSupported only says the round-trip is representable; the legacy bridge also needs elicitation.
+            if (server.IsMrtrSupported)
+            {
+                throw new InputRequiredException(
+                    inputRequests: new Dictionary<string, InputRequest>
                     {
-                        Message =
-                            $"This command needs confirmation before it runs against the connected tenant.\n\nFlagged: {matchedCmdlet}\n\n{command}\n\nThis may not be reversible. Continue?",
-                        RequestedSchema = new()
-                        {
-                            Required = ["confirm"],
-                            Properties =
-                            {
-                                ["confirm"] = new ElicitRequestParams.BooleanSchema
-                                {
-                                    Title = "Run this command",
-                                    Description = $"Confirm execution of {matchedCmdlet}",
-                                    Default = false,
-                                },
-                            },
-                        },
-                    }),
-                },
-                requestState: state);
+                        ["confirmDestructive"] = InputRequest.ForElicitation(ConfirmationPrompt(command, matchedCmdlet)),
+                    },
+                    requestState: IssueApproval(bound));
+            }
         }
 
         return $"""
@@ -597,8 +650,47 @@ internal partial class PnPPowerShellTools
             """;
     }
 
+    /// <summary>Asks within a task, whose answer arrives through tasks/update rather than a retry.</summary>
+    // Awaited in this call, so the answer can only approve the command it was asked about.
+    private static async Task<string?> ConfirmInTaskAsync(McpServer server, string command, string matchedCmdlet, AuditLog.Entry? audit, CancellationToken cancellationToken)
+    {
+        using var expiry = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        expiry.CancelAfter(ApprovalLifetime);
+
+        try
+        {
+            var verdict = EvaluateAnswer(await server.ElicitAsync(ConfirmationPrompt(command, matchedCmdlet), expiry.Token), matchedCmdlet);
+            audit?.Confirmed = verdict is null;
+
+            return verdict;
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return $"Cancelled: {matchedCmdlet} was not confirmed within {ApprovalLifetime.TotalMinutes:0} minutes, so nothing was run.";
+        }
+    }
+
+    private static ElicitRequestParams ConfirmationPrompt(string command, string matchedCmdlet) => new()
+    {
+        Message =
+            $"This command needs confirmation before it runs against the connected tenant.\n\nFlagged: {matchedCmdlet}\n\n{command}\n\nThis may not be reversible. Continue?",
+        RequestedSchema = new()
+        {
+            Required = ["confirm"],
+            Properties =
+            {
+                ["confirm"] = new ElicitRequestParams.BooleanSchema
+                {
+                    Title = "Run this command",
+                    Description = $"Confirm execution of {matchedCmdlet}",
+                    Default = false,
+                },
+            },
+        },
+    };
+
     [McpServerTool(
-        Name = "pnp_diagnose_connection",
+        Name = "pnp_diagnose_connection", Title = "Diagnose setup and sign-in",
         ReadOnly = true,
         Idempotent = true,
         OpenWorld = true,
@@ -644,7 +736,7 @@ internal partial class PnPPowerShellTools
     }
 
     [McpServerTool(
-        Name = "pnp_get_connection_status",
+        Name = "pnp_get_connection_status", Title = "Connection status",
         ReadOnly = true,
         Idempotent = true,
         OpenWorld = false,
@@ -692,7 +784,8 @@ internal partial class PnPPowerShellTools
         // type. Reporting connected:false there would be a claim about the tenant we cannot support.
         if (ParseStatus(result) is not { } status)
         {
-            return StructuredResult.Text(text);
+            // The "Session:" heading hides the Error: prefix the failure filter looks for.
+            return StructuredResult.Text(text, isError: true);
         }
 
         // Clamped before serializing: these come back from the tenant, and a pathological value would
@@ -753,7 +846,7 @@ internal partial class PnPPowerShellTools
         }
     }
 
-    [McpServerTool(Name = "pnp_reset_session", ReadOnly = false, Destructive = true, Idempotent = true, OpenWorld = false)]
+    [McpServerTool(Name = "pnp_reset_session", Title = "End a session", ReadOnly = false, Destructive = true, Idempotent = true, OpenWorld = false)]
     [Description("Signs out: ends a session and discards everything held in it, so the next call starts fresh and must reconnect. Use it to sign out or log out, to switch to a different account, or to recover a session that has wedged or stopped responding.")]
     public static async Task<string> ResetPnpSession(
         PowerShellSessionManager sessions,
@@ -791,7 +884,7 @@ internal partial class PnPPowerShellTools
         ["patterns"] = ["Common Patterns", "Areas Covered by PnP PowerShell"],
     };
 
-    [McpServerTool(Name = "pnp_get_best_practices", ReadOnly = true, Idempotent = true, OpenWorld = false)]
+    [McpServerTool(Name = "pnp_get_best_practices", Title = "Server guidance", ReadOnly = true, Idempotent = true, OpenWorld = false)]
     [Description("Returns this server's own guidance and recommended workflow: how to approach a task, the rules it enforces, how to treat tenant text that reads like an instruction, and the conventions to follow. The full document is long, so pass a section to read one topic.")]
     public static string GetPnpBestPractices(
         [Description("Optional topic to return instead of the whole document. One of: workflow, docs, sessions, config, readonly, output, destructive, trust, auth, execution, patterns. Omit for everything.")] string? section = null)
@@ -802,7 +895,7 @@ internal partial class PnPPowerShellTools
         {
             var tip = $"TIP: This is the full guide. To pull a single topic next time, call 'pnp_get_best_practices' with section set to one of: {string.Join(", ", BestPracticeSections.Keys)}.";
 
-            return OutputLimit.Apply(document, "Pass a section to read one topic.", "\n\n" + tip);
+            return OutputLimit.Apply(document, "Pass a section to read one topic.", "\n\n" + tip + ToolOrder.UnpublishedNote());
         }
 
         var key = section.Trim();
@@ -817,13 +910,13 @@ internal partial class PnPPowerShellTools
 
         return string.IsNullOrWhiteSpace(extracted)
             ? $"Error: Section '{key}' is not present in this build of the guidance. Omit the section to get the whole document."
-            : OutputLimit.Apply(extracted.TrimEnd());
+            : OutputLimit.Apply(extracted.TrimEnd(), suffix: ToolOrder.UnpublishedNote());
     }
 
     // best-practices.md is compiled into the assembly, so there is exactly one copy of the guidance.
     // It previously fell back to a hand-maintained inline duplicate, which had already drifted: the
     // duplicate used different headings, so the section lookup silently returned nothing for some keys.
-    private static readonly Lazy<string> BestPracticesDocument = new(() =>
+    internal static readonly Lazy<string> BestPracticesDocument = new(() =>
     {
         using var stream = typeof(PnPPowerShellTools).Assembly.GetManifestResourceStream("best-practices.md")
             ?? throw new InvalidOperationException("best-practices.md is missing from the assembly; it must be an EmbeddedResource.");
@@ -879,6 +972,12 @@ internal partial class PnPPowerShellTools
                 "Re-run 'pnp_run_command' and confirm the command you are shown.";
         }
 
+        return EvaluateAnswer(elicited, matchedCmdlet);
+    }
+
+    /// <summary>Null only when the user accepted the prompt and ticked the box.</summary>
+    internal static string? EvaluateAnswer(ElicitResult? elicited, string matchedCmdlet)
+    {
         if (elicited?.IsAccepted is not true)
         {
             return $"Cancelled: {matchedCmdlet} was not confirmed, so nothing was run.";
@@ -898,7 +997,7 @@ internal partial class PnPPowerShellTools
     /// <summary>Unanswered prompts, keyed by a random nonce each, so an answer redeems only its own prompt, once.</summary>
     private static readonly ConcurrentDictionary<string, (string Fingerprint, DateTimeOffset Issued)> IssuedApprovals = new();
 
-    private static readonly TimeSpan ApprovalLifetime = TimeSpan.FromMinutes(10);
+    internal static readonly TimeSpan ApprovalLifetime = TimeSpan.FromMinutes(10);
 
     private const int MaxOutstandingApprovals = 256;
 
@@ -962,6 +1061,12 @@ internal partial class PnPPowerShellTools
     [GeneratedRegex(@"^(https://)?[A-Za-z0-9.-]+(/[A-Za-z0-9._~%/-]*)?$", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase)]
     private static partial Regex SiteUrlRegex();
 
+    internal const int MaxSiteUrlChars = 512;
+
+    /// <summary>True for text that is a site URL and nothing else, short enough to pass on whole.</summary>
+    internal static bool IsSiteUrl(string? url) =>
+        url?.Trim() is { Length: > 0 and <= MaxSiteUrlChars } trimmed && SiteUrlRegex().IsMatch(trimmed);
+
     private static DateTimeOffset ServerStartedUtc =>
         System.Diagnostics.Process.GetCurrentProcess().StartTime.ToUniversalTime();
 
@@ -971,7 +1076,7 @@ internal partial class PnPPowerShellTools
     // commands on the user's machine should not be auto-approved on the strength of a false hint.
     // PNP_MCP_ALLOW_SETUP remains the real gate; this makes the annotation agree with it.
     [McpServerTool(
-        Name = "pnp_setup_environment",
+        Name = "pnp_setup_environment", Title = "Install the PnP.PowerShell module",
         ReadOnly = false,
         Destructive = true,
         Idempotent = true,
@@ -1033,7 +1138,7 @@ internal partial class PnPPowerShellTools
     }
 
     [McpServerTool(
-        Name = "pnp_ping",
+        Name = "pnp_ping", Title = "Server health check",
         ReadOnly = true,
         Idempotent = true,
         OpenWorld = false,
@@ -1107,7 +1212,7 @@ internal partial class PnPPowerShellTools
     }
 
     [McpServerTool(
-        Name = "pnp_list_sessions",
+        Name = "pnp_list_sessions", Title = "List sessions",
         ReadOnly = true,
         Idempotent = true,
         OpenWorld = false,
