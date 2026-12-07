@@ -11,13 +11,13 @@
       "sizes": ["300x392"]
     }
   ],
-  "version": "0.1.8-beta",
+  "version": "0.1.7-beta",
   "packages": [
     {
       "registryType": "nuget",
       "registryBaseUrl": "https://api.nuget.org/v3/index.json",
       "identifier": "PnP.PowerShell.MCPServer",
-      "version": "0.1.8-beta",
+      "version": "0.1.7-beta",
       "transport": {
         "type": "stdio"
       },
